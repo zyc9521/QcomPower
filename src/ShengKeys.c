@@ -25,6 +25,7 @@
 #include "win_hid_irq.h"
 #include "sm8550_mmio.h"
 #include "win_file_log.h"
+#include "WinShengFpcWakeIpc.h"
 
 #define KEYS_VENDOR_ID      0x2717U /* Xiaomi */
 #define KEYS_PRODUCT_ID     0x5850U /* Sheng Keys */
@@ -146,6 +147,11 @@ typedef struct _KEYS_EXT {
     PCALLBACK_OBJECT hall_cb_obj;
     PVOID          hall_cb_reg;
     LONG           last_lid_closed;
+    /* Fingerprint wake-on-touch bridge (WinShengFpc.sys -> HID System Wake Up) */
+    PCALLBACK_OBJECT fpc_wake_cb_obj;
+    PVOID          fpc_wake_cb_reg;
+    volatile LONG  fpc_wake_pending;
+    int64_t        fpc_wake_last_qpc;
 } KEYS_EXT;
 
 static KEYS_EXT *get_ext(PDEVICE_OBJECT Dev) {
@@ -279,6 +285,23 @@ static VOID KeysWorkRoutine(PDEVICE_OBJECT Dev, PVOID Ctx) {
     (void)Dev;
     KEYS_EXT *ext = (KEYS_EXT *)Ctx;
 
+    /* Fingerprint wake-on-touch: emit the same System Wake Up pulse as Hall
+     * lid-open so Windows turns the display on. 2s QPC throttle guards against
+     * a finger resting on the sensor re-triggering after the screen lights up. */
+    if (__atomic_exchange_n(&ext->fpc_wake_pending, 0, __ATOMIC_ACQ_REL) != 0) {
+        LARGE_INTEGER freq = { .QuadPart = 0 };
+        LARGE_INTEGER now = KeQueryPerformanceCounter(&freq);
+        int64_t min_gap = (freq.QuadPart > 0) ? (freq.QuadPart * 2LL) : 0;
+        if (ext->fpc_wake_last_qpc == 0 || min_gap == 0 ||
+            (now.QuadPart - ext->fpc_wake_last_qpc) >= min_gap) {
+            ext->fpc_wake_last_qpc = now.QuadPart;
+            emit_report(ext, 2U, 0x04U); /* System Wake Up */
+            emit_report(ext, 2U, 0x00U);
+            ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_keys.log",
+                         "KeysFpcWake: finger touch -> HID System Wake Up emitted\r\n");
+        }
+    }
+
     if (__atomic_exchange_n(&ext->resume_pending, 0, __ATOMIC_ACQ_REL) != 0) {
         keys_rearm_all(ext, "KeysRecover: re-armed PON+GPIO6+PDC\r\n");
     }
@@ -332,7 +355,8 @@ static VOID KeysWorkRoutine(PDEVICE_OBJECT Dev, PVOID Ctx) {
     if (__atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE) == 0 &&
         (__atomic_load_n(&ext->isr_latched_pon, __ATOMIC_ACQUIRE) != 0U ||
          __atomic_load_n(&ext->isr_latched_gpio, __ATOMIC_ACQUIRE) != 0U ||
-         __atomic_load_n(&ext->resume_pending, __ATOMIC_ACQUIRE) != 0)) {
+         __atomic_load_n(&ext->resume_pending, __ATOMIC_ACQUIRE) != 0 ||
+         __atomic_load_n(&ext->fpc_wake_pending, __ATOMIC_ACQUIRE) != 0)) {
         KeInsertQueueDpc(&ext->irq_dpc, NULL, NULL);
     }
     ExReleaseRundownProtection(&ext->rundown);
@@ -465,6 +489,20 @@ static VOID KeysHallCallback(PVOID CallbackContext, PVOID Argument1, PVOID Argum
     }
 }
 
+/* Fingerprint wake-on-touch: WinShengFpc.sys detected a finger during Modern
+ * Standby (display off). Defer to the existing CriticalWorkQueue path and emit
+ * the SAME HID System Wake Up report as Hall lid-open, which turns the display
+ * on through the Windows input stack. Runs at arbitrary IRQL: atomics only. */
+static VOID KeysFpcWakeCallback(PVOID CallbackContext, PVOID Argument1, PVOID Argument2) {
+    (void)Argument2;
+    KEYS_EXT *ext = (KEYS_EXT *)CallbackContext;
+    if (!ext) return;
+    if ((ULONG)(uintptr_t)Argument1 != WINSHENG_FPC_WAKE_ARG_TOUCH) return;
+    if (__atomic_load_n(&ext->stopping, __ATOMIC_ACQUIRE) != 0) return;
+    __atomic_store_n(&ext->fpc_wake_pending, 1, __ATOMIC_RELEASE);
+    KeInsertQueueDpc(&ext->irq_dpc, NULL, NULL);
+}
+
 static NTSTATUS KeysStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, KEYS_EXT *ext) {
     ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_keys.log", "KeysStart: begin\r\n");
     ext->pon_apid = -1;
@@ -543,6 +581,21 @@ static NTSTATUS KeysStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, KEYS_EXT *ext)
             ext->hall_cb_reg = ExRegisterCallback(ext->hall_cb_obj, KeysHallCallback, ext);
         }
     }
+    /* Fingerprint wake-on-touch bridge: WinShengFpc.sys notifies this object
+     * when a finger touches the sensor while the display is off (S0ix).
+     * Zero-initialize first: KeysStop may run after a partially failed start. */
+    ext->fpc_wake_cb_obj = NULL;
+    ext->fpc_wake_cb_reg = NULL;
+    {
+        UNICODE_STRING u; OBJECT_ATTRIBUTES oa;
+        RtlInitUnicodeString(&u, WINSHENG_FPC_WAKE_CB_NAME);
+        InitializeObjectAttributes(&oa, &u, OBJ_CASE_INSENSITIVE | OBJ_PERMANENT, NULL, NULL);
+        if (NT_SUCCESS(ExCreateCallback(&ext->fpc_wake_cb_obj, &oa, TRUE, TRUE)) && ext->fpc_wake_cb_obj) {
+            ext->fpc_wake_cb_reg = ExRegisterCallback(ext->fpc_wake_cb_obj, KeysFpcWakeCallback, ext);
+            ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_keys.log",
+                         "KeysStart: ShengFpcWake listener registered\r\n");
+        }
+    }
     hid_enable_read(&ext->read);
     KeInitializeEvent(&ext->stop_ev, NotificationEvent, FALSE);
     KeInitializeEvent(&ext->wd_wake_ev, SynchronizationEvent, FALSE);
@@ -553,7 +606,7 @@ static NTSTATUS KeysStart(PDEVICE_OBJECT Dev, PDEVICE_OBJECT Pdo, KEYS_EXT *ext)
         (void)ObReferenceObjectByHandle(th, 0x001FFFFFUL, NULL, KernelMode, &ext->wd_thread, NULL);
         ZwClose(th);
     }
-    ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_keys.log", "KeysStart v2.2.0.0: OK PDC SPI 481 + Hall Lid + D0/4s SPMI self-heal\r\n");
+    ws_log_write(L"\\??\\C:\\Users\\Public\\winsheng_keys.log", "KeysStart v2.2.4.0: OK PDC SPI 481 + Hall Lid + FPC wake-on-touch + D0/4s SPMI self-heal\r\n");
     return STATUS_SUCCESS;
 }
 
@@ -572,6 +625,8 @@ static VOID KeysStop(KEYS_EXT *ext) {
     }
     if (ext->hall_cb_reg) { ExUnregisterCallback(ext->hall_cb_reg); ext->hall_cb_reg = NULL; }
     if (ext->hall_cb_obj) { ObDereferenceObject(ext->hall_cb_obj); ext->hall_cb_obj = NULL; }
+    if (ext->fpc_wake_cb_reg) { ExUnregisterCallback(ext->fpc_wake_cb_reg); ext->fpc_wake_cb_reg = NULL; }
+    if (ext->fpc_wake_cb_obj) { ObDereferenceObject(ext->fpc_wake_cb_obj); ext->fpc_wake_cb_obj = NULL; }
     if (ext->irq_obj) {
         IO_DISCONNECT_INTERRUPT_PARAMETERS d = { CONNECT_LINE_BASED, { ext->irq_obj } };
         IoDisconnectInterruptEx(&d);

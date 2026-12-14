@@ -9,7 +9,7 @@ Qualcomm PM8550 / PM8550B PMIC GLINK battery class miniport and GPIO hardware ke
 
 - **Battery Class Driver** (`src/QcomPower.c`, `src/ShengBattmgr.c`, `src/QcomGlink.c`, `src/QcomSmem.c`, `src/qcompower_rate.h`, `src/winsheng_battmgr_ipc.h`):
   - Consumes ADSP `battmgr` IPC v2 telemetry from [`SharkyWoA/QcomAudio`](https://github.com/SharkyWoA/QcomAudio) (health / SOH, `smart_chg` inhibit, FG1/FG2 mWh reporting, weak SDP net-discharge handling, clamped `BATTERY_CHARGING` rate)
-- **Hardware Keys Driver** (`src/ShengKeys.c`, `ShengKeys.inf`): Volume & power button GPIO HID reporting
+- **Hardware Keys Driver** (`src/ShengKeys.c`, `ShengKeys.inf`): Volume & power button GPIO HID reporting, Hall lid sleep/wake, and fingerprint wake-on-touch bridge (`\Callback\ShengFpcWake` from `WinShengFpc.sys` -> HID System Wake Up report turns the display on during Modern Standby)
 - **Host Unit Tests**: `tests/test_qcompower_rate_host.c` (ASan+UBSan verified)
 
 Part of [`SharkyWoA/SharkyWoA-sheng`](https://github.com/SharkyWoA/SharkyWoA-sheng).
